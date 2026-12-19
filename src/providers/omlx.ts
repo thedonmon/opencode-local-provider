@@ -1,6 +1,6 @@
 import { z } from "zod"
-import type { LocalModel } from "../types"
-import type { ProviderImpl } from "./shared"
+import type { LocalModel, LocalTarget } from "../types"
+import { warnProvider, type ProviderImpl } from "./shared"
 
 const HealthSchema = z.object({
   status: z.string().optional(),
@@ -12,16 +12,22 @@ const HealthSchema = z.object({
 })
 
 const StatusResponseSchema = z.object({
-  models: z.array(
-    z.object({
-      id: z.string(),
-      loaded: z.boolean().optional(),
-      model_type: z.string().optional(),
-      engine_type: z.string().optional(),
-      max_context_window: z.number().optional(),
-    }),
-  ),
+  models: z.array(z.unknown()),
 })
+
+const ModelItemSchema = z.object({
+  id: z.string().min(1),
+  // The status endpoint reports both fields for every model. A missing or
+  // wrongly typed type/load value is malformed metadata, not authoritative
+  // nonchat/empty inventory.
+  loaded: z.boolean(),
+  model_type: z.string().min(1),
+  max_context_window: z.number().optional(),
+})
+
+function positive(value: number | undefined) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
+}
 
 async function detect(url: string, headers?: Record<string, string>) {
   try {
@@ -37,29 +43,49 @@ async function detect(url: string, headers?: Record<string, string>) {
   }
 }
 
-async function probe(url: string, headers?: Record<string, string>): Promise<LocalModel[]> {
+async function probe(
+  url: string,
+  headers?: Record<string, string>,
+  target?: LocalTarget,
+): Promise<LocalModel[]> {
   const res = await fetch(url + "/v1/models/status", {
     headers,
     signal: AbortSignal.timeout(1000),
   })
   if (!res.ok) throw new Error(`oMLX probe failed: ${res.status}`)
-  const body = StatusResponseSchema.parse(await res.json())
 
-  return body.models
-    .filter((m) => {
-      if (m.loaded !== true) return false
-      const t = m.model_type ?? ""
-      return t === "llm" || t === "vlm"
-    })
-    .map((m) => {
-      const modelType = m.model_type ?? ""
-      return {
-        id: m.id,
-        context: m.max_context_window ?? 0,
-        toolcall: true,
-        vision: modelType === "vlm",
-      }
-    })
+  let body: z.infer<typeof StatusResponseSchema>
+  try {
+    body = StatusResponseSchema.parse(await res.json())
+  } catch {
+    throw new Error("oMLX probe failed: invalid response")
+  }
+
+  const records: Array<z.infer<typeof ModelItemSchema>> = []
+  let invalid = 0
+  for (const raw of body.models) {
+    const parsed = ModelItemSchema.safeParse(raw)
+    if (parsed.success) records.push(parsed.data)
+    else invalid += 1
+  }
+  if (!records.length && invalid) throw new Error("oMLX probe failed: invalid response")
+  if (invalid) {
+    warnProvider(`oMLX listing skipped ${invalid} invalid model record${invalid === 1 ? "" : "s"}`)
+  }
+
+  const loadedOnly = target?.includeUnloaded !== true
+  return records
+    .filter((model) => model.model_type === "llm" || model.model_type === "vlm")
+    .filter((model) => !loadedOnly || model.loaded === true)
+    .map((model) => ({
+      id: model.id,
+      context: positive(model.max_context_window) ?? 0,
+      // The status endpoint has no capability field. `true` preserves the
+      // long-standing behavior for llm/vlm models; revisit if oMLX exposes an
+      // authoritative tools capability.
+      toolcall: true,
+      vision: model.model_type === "vlm",
+    }))
 }
 
 const omlx: ProviderImpl = {

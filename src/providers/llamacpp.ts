@@ -88,7 +88,9 @@ async function detect(url: string, headers?: Record<string, string>) {
 }
 
 async function probe(url: string, headers?: Record<string, string>): Promise<LocalModel[]> {
-  const loadedContext = await runtimeContext(url, headers)
+  // `/props` reports capabilities even when it has no context, in which case
+  // runtimeInfo falls back to slots while keeping those flags.
+  const running = await runtimeInfo(url, headers)
   const res = await fetch(url + "/v1/models", {
     headers,
     signal: AbortSignal.timeout(1000),
@@ -99,13 +101,13 @@ async function probe(url: string, headers?: Record<string, string>): Promise<Loc
   return (body.data ?? []).map((item) => ({
     id: item.id,
     context: Number(
-      loadedContext ??
+      running.context ??
         item.meta?.n_ctx ??
         item.meta?.n_ctx_train ??
         0,
     ),
-    toolcall: false,
-    vision: false,
+    toolcall: running.toolcall ?? false,
+    vision: running.vision ?? false,
   }))
 }
 

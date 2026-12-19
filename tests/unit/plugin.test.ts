@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Config, PluginInput } from "@opencode-ai/plugin"
@@ -150,10 +150,9 @@ describe("config hook", () => {
       const loaded = swapConfig()
       await hooks.config!(loaded)
       expect(loaded.provider!.local!.models!["swap/qwen"]!.limit).toEqual({ context: 262144, output: 32000 })
-      expect(JSON.parse(await readFile(join(cacheHome, "opencode-local-provider", "models.json"), "utf8"))).toEqual({
-        "https://swap.example.com/v1": { qwen: { context: 262144, toolcall: false, vision: true } },
-      })
 
+      // Keyed llama-swap targets keep this observation in the plugin instance;
+      // they do not write the legacy file cache.
       state.running = false
       const swapped = swapConfig()
       await hooks.config!(swapped)
@@ -224,6 +223,59 @@ describe("config hook", () => {
 
       // OpenAI-compatible SDKs send options.apiKey themselves.
       expect(cfg.provider!.local!.models!["swap/qwen"]!.headers).toEqual({})
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test("does not probe or advertise implicit defaults with a provider-wide key", async () => {
+    const originalFetch = globalThis.fetch
+    const calls: string[] = []
+    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      calls.push(url)
+      if (new Headers(init?.headers).get("Authorization") !== "Bearer dummy-shared-key") {
+        return new Response(null, { status: 401 })
+      }
+      if (url === "https://swap.example.com/v1/models") {
+        return Response.json({
+          data: [{ id: "qwen", owned_by: "llama-swap", context_length: 4096 }],
+        })
+      }
+      if (url === "https://swap.example.com/running") {
+        return Response.json({ running: [] })
+      }
+      return new Response(null, { status: 404 })
+    }) as unknown as typeof fetch
+    const { client, logs } = fakeClient()
+
+    try {
+      const hooks = await LocalProviderPlugin({ client, serverUrl: new URL("http://opencode.test") } as PluginInput)
+      const cfg: Config = {
+        provider: {
+          local: {
+            options: {
+              apiKey: "dummy-shared-key",
+              includeDefaults: true,
+              targets: { swap: { url: "https://swap.example.com", kind: "llamaswap", includeUnloaded: true } },
+            },
+          },
+        },
+      }
+
+      await hooks.config!(cfg)
+
+      expect(Object.keys(cfg.provider!.local!.models!)).toEqual(["swap/qwen"])
+      // The declared key is left untouched; the host still owns it.
+      expect(cfg.provider!.local!.options!.apiKey).toBe("dummy-shared-key")
+      // No implicit default endpoint was probed, so the shared key cannot be
+      // sent to one.
+      expect(calls.every((url) => url.startsWith("https://swap.example.com"))).toBe(true)
+      expect(
+        logs.some(
+          (item) => item.level === "warn" && item.message.includes("built-in default targets are skipped"),
+        ),
+      ).toBe(true)
     } finally {
       globalThis.fetch = originalFetch
     }

@@ -75,7 +75,7 @@ It asks for:
 - a target ID, like `studio` or `remote-ollama`
 - the server URL, with or without `/v1`
 - the server's API key. Leave it empty if the server has none. Enter `{env:VAR_NAME}` to store a reference to an environment variable instead of the key itself
-- which models to list: only loaded models, or every model the server offers (useful for llama-swap, which loads models on demand)
+- which models to list: only loaded models, or the server's available/downloaded inventory (supported by llama-swap, LM Studio, Ollama and oMLX). Listing never loads or runs a model
 
 The plugin checks that the server answers before it saves anything, then adds the target to your OpenCode global config. Run it again to add more servers.
 
@@ -112,11 +112,11 @@ Target fields:
 - `url` (required): the server URL
 - `kind` (optional): one of `ollama`, `lmstudio`, `llamacpp`, `vllm`, `exo`, `llamaswap`, `omlx`, `mlxvlm`, `openai`. If you leave it out, the backend is detected. `openai` treats any server as a plain OpenAI-compatible endpoint
 - `apiKey` (optional): sent as `Authorization: Bearer <key>` when probing the server and with every chat request to its models. Use `{env:VAR_NAME}` to keep the key out of the config file
-- `includeUnloaded` (optional, llama-swap only): list every model llama-swap offers, not only the loaded ones. The plugin reads their details from `/v1/models` and does not load them
+- `includeUnloaded` (optional): list the server's available/downloaded models, not only the loaded ones. Supported by llama-swap, LM Studio, Ollama and oMLX. The plugin reads listings, tags and status metadata only; it never loads, pulls or invokes a model. Ollama unloaded models fall back to the default context because only `/api/ps` reports a measured context
 
-Explicit targets override the built-in defaults when they use the same ID. A key set in `provider.local.options.apiKey` applies to every target that has no `apiKey` of its own.
+Explicit targets override the built-in defaults when they use the same ID. If `provider.local.options.apiKey` is set, built-in default targets are skipped so that key is never sent to an endpoint you did not configure; only explicit targets (and a legacy `baseURL`) are probed and listed, and the shared key applies to those without an `apiKey` of their own. Add any default endpoint you use as an explicit target to receive the shared key, or remove the shared key to re-enable the automatic defaults.
 
-With `includeDefaults: true`, the built-in default `127.0.0.1` targets are also checked at runtime even though they are not written into config. Set it to `false` if you only use custom targets.
+With `includeDefaults: true`, the built-in default `127.0.0.1` targets are also checked at runtime even though they are not written into config, unless a provider-wide `apiKey` is set (see above). Set it to `false` if you only use custom targets.
 
 ## OpenCode v2
 
@@ -141,7 +141,7 @@ The same package works with OpenCode v2. Setup differs in a few places:
   }
   ```
 
-- **Refreshing:** the plugin probes again every minute and whenever a target is added or removed, so you don't need to restart OpenCode to see newly loaded models. Remembered llama-swap context sizes are kept in the plugin's own storage instead of `~/.cache`.
+- **Refreshing:** the plugin probes again every minute and whenever a target is added or removed, so you don't need to restart OpenCode to see newly loaded models. Remembered llama-swap context sizes for anonymous targets are kept in the plugin's own storage instead of `~/.cache`; keyed targets keep them in memory only.
 
 - **Model overrides:** they go under `providers.local.models` (note `providers`), keyed by `<target>/<model>`, and use v2's model fields. OpenCode applies them on top of what the plugin detected:
 
@@ -223,7 +223,7 @@ If chats fail with `Missing auth credential: apiKey`, update the plugin to 0.3.1
 
 ## How Models Appear
 
-Models are discovered dynamically from each configured target. By default, only **loaded** models are listed.
+Models are discovered dynamically from each configured target. By default, only **loaded** models are listed. Set `includeUnloaded: true` to list a server's available inventory (llama-swap, LM Studio, Ollama, oMLX) without loading anything.
 
 To avoid collisions, model IDs are prefixed with the target ID:
 
@@ -239,12 +239,14 @@ Models that don't chat in text, such as speech-to-text, rerankers, or embeddings
 OpenCode compacts a conversation once it nears the model's context size, so each model needs the right one. The plugin uses the first of these that it finds:
 
 1. Settings for the model in your OpenCode config (see below)
-2. What the running server reports: llama.cpp, or a llama-swap model that is currently loaded
-3. The server's `/v1/models` listing (`context_length`, `context_window`, `max_model_len` or `meta.n_ctx`)
-4. What a llama-swap model reported the last time it was loaded when OpenCode started. These values are kept in `~/.cache/opencode-local-provider/models.json`
+2. What the running server reports: llama.cpp, a llama-swap model that is currently loaded, LM Studio's `loaded_context_length`, or Ollama's `/api/ps` context
+3. The server's `/v1/models` listing (`context_length`, `context_window`, `max_model_len`, `max_context_length` or `meta.n_ctx`)
+4. What a llama-swap model reported the last time it was loaded during this plugin session. Anonymous targets also use `~/.cache/opencode-local-provider/models.json` (v1) or plugin storage (v2); targets with an API key keep these values in memory only and do not use a prior-session cache
 5. 32,768 tokens
 
 The output limit is a quarter of the context, capped at 32,000 tokens. Sizes are read when OpenCode starts, so restart it to pick up changes.
+
+LM Studio and Ollama can list downloaded models with `includeUnloaded: true`, and LM Studio downloaded models use `max_context_length` until they are loaded. Listing never loads a model; on-demand loading during chat still needs LM Studio's JIT server setting enabled. Ollama does not report a measured context for unloaded models, so they use the default above. Ollama metadata is fetched four models at a time; a very large installed library can take several seconds to list.
 
 ### llama-swap servers
 
@@ -267,6 +269,8 @@ models:
 ```
 
 Set `context` to the `-c` value in `cmd`. Without `-c`, llama-server chooses the size when it loads the model, and may reduce it to fit in memory.
+
+Capability memory for a llama-swap model is scoped to its target and effective key. Anonymous targets may use the on-disk/plugin cache across sessions; authenticated targets never write it, so a keyed model cannot inherit another authenticated target's capabilities at the same URL, and the first unloaded listing after a restart falls back to the listing or default values.
 
 ### Overriding a model
 

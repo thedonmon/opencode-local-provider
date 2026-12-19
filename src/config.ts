@@ -91,6 +91,11 @@ export function getProviderTargets(provider?: Pick<Provider, "options">) {
   const configured = getConfiguredTargets(provider)
   if (provider?.options?.includeDefaults === false) return configured
 
+  // A provider-wide key can be inherited by the host for every chat request
+  // (v1). Only targets the user explicitly configured may receive it; probing
+  // or advertising implicit endpoints would leak it to hosts they never chose.
+  if (getProviderApiKey(provider)) return configured
+
   const urls = new Set(Object.values(configured).map((item) => item.url))
   const builtin = Object.fromEntries(
     Object.entries(defaults).filter(([id, item]) => !configured[id] && !urls.has(item.url)),

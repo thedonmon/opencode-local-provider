@@ -4,6 +4,13 @@ export const KINDS = ["ollama", "lmstudio", "llamacpp", "vllm", "exo", "llamaswa
 
 export type LocalProviderKind = (typeof KINDS)[number]
 
+// Capability values a probe explicitly observed. An absent field means
+// "unknown", not false; only the cache uses this provenance.
+export type CapabilityEvidence = {
+  toolcall?: boolean
+  vision?: boolean
+}
+
 export type LocalModel = {
   id: string
   name?: string
@@ -13,12 +20,19 @@ export type LocalModel = {
   // Read from the running server rather than a listing, so it can be
   // remembered for when the model is unloaded.
   live?: boolean
+  // False when runtime capability flags were observed without a measured
+  // running context. In that case the listing's context is not cached as live.
+  liveContext?: boolean
+  // Internal provenance for the capability cache. Never persisted.
+  reported?: CapabilityEvidence
 }
 
 export type LocalTarget = {
   url: string
   kind?: LocalProviderKind
   apiKey?: string
-  // llama-swap: also list models that are not loaded yet
+  // List the server's available/downloaded models instead of only loaded
+  // ones. Supported by llama-swap, LM Studio, Ollama and oMLX; discovery never
+  // loads a model.
   includeUnloaded?: boolean
 }

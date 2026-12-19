@@ -57,6 +57,53 @@ describe("OpenAI-compatible model listing", () => {
     expect(isChatModel({ id: "rerank", capabilities: { reranker: true } })).toBe(false)
     expect(isChatModel({ id: "embed", capabilities: ["embedding"] })).toBe(false)
   })
+
+  test("filters explicit non-chat types without name heuristics", () => {
+    expect(isChatModel({ id: "typed-embed", type: "embedding" })).toBe(false)
+    expect(isChatModel({ id: "typed-rerank", model_type: "reranker" })).toBe(false)
+    expect(isChatModel({ id: "typed-speech", type: "speech" })).toBe(false)
+    expect(isChatModel({ id: "tts", capabilities: { text_to_speech: true } })).toBe(false)
+    expect(isChatModel({ id: "chat", type: "llm" })).toBe(true)
+    expect(isChatModel({ id: "reasoner", type: "reasoning", capabilities: ["reasoning"] })).toBe(true)
+    expect(isChatModel({ id: "embed-but-chat", context_length: 4096 })).toBe(true)
+  })
+
+  test("keeps text chat models with an extra non-chat capability", () => {
+    expect(
+      isChatModel({
+        id: "hybrid",
+        capabilities: ["completion", "reranker"],
+        architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+      }),
+    ).toBe(true)
+    expect(
+      isChatModel({
+        id: "audio-chat",
+        type: "audio",
+        capabilities: ["completion"],
+        architecture: { input_modalities: ["text", "audio"], output_modalities: ["text"] },
+      }),
+    ).toBe(true)
+    // Text modalities are still required: audio-only input is not chat.
+    expect(
+      isChatModel({
+        id: "audio-only",
+        type: "audio",
+        capabilities: ["completion"],
+        architecture: { input_modalities: ["audio"], output_modalities: ["text"] },
+      }),
+    ).toBe(false)
+    // An explicit embedding type is still excluded even if a chat capability
+    // is also advertised.
+    expect(
+      isChatModel({
+        id: "typed-embed-chat",
+        type: "embedding",
+        capabilities: ["completion"],
+        architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+      }),
+    ).toBe(false)
+  })
 })
 
 describe("OpenAI-compatible fallback", () => {
@@ -104,6 +151,32 @@ describe("OpenAI-compatible fallback", () => {
 
     try {
       await expect(probe("http://nothing.test")).rejects.toThrow("No supported local provider detected")
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test("drops typed non-chat entries but keeps unknown chat models", async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = mockFetch({
+      "http://catalog.test/v1/models": {
+        object: "list",
+        data: [
+          { id: "typed-embed", type: "embedding" },
+          { id: "embed-but-chat", context_length: 4096 },
+          {
+            id: "hybrid",
+            capabilities: ["completion", "reranker"],
+            architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+          },
+          { id: "typed-rerank", type: "reranker" },
+        ],
+      },
+    })
+
+    try {
+      const result = await probe("http://catalog.test", "openai")
+      expect(result.models.map((model) => model.id)).toEqual(["embed-but-chat", "hybrid"])
     } finally {
       globalThis.fetch = originalFetch
     }

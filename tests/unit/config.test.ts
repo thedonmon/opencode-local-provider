@@ -112,3 +112,45 @@ test("supports opting out of default targets", () => {
     },
   })
 })
+
+test("skips implicit defaults when a provider-wide key is configured", () => {
+  const targets = getProviderTargets({
+    options: {
+      apiKey: "dummy-shared-key",
+      targets: {
+        studio: {
+          url: "http://192.168.1.10:1234",
+          kind: "lmstudio",
+        },
+      },
+    },
+  })
+
+  // Only the explicit target may use the provider-wide key. No built-in
+  // default endpoint is planned or advertised.
+  expect(targets).toEqual({
+    studio: {
+      url: "http://192.168.1.10:1234/v1",
+      kind: "lmstudio",
+    },
+  })
+})
+
+test("keeps an explicit legacy baseURL as the only target with a shared key", () => {
+  const targets = getProviderTargets({
+    options: {
+      apiKey: "dummy-shared-key",
+      baseURL: "http://192.168.1.10:1234",
+    },
+  })
+
+  expect(targets).toEqual({
+    default: { url: "http://192.168.1.10:1234/v1" },
+  })
+})
+
+test("keeps all defaults when no shared key is configured", () => {
+  const targets = getProviderTargets({ options: { targets: {} } })
+
+  expect(Object.keys(targets)).toEqual(Object.keys(supportedProviderDefaultURLs))
+})

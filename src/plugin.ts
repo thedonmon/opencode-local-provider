@@ -15,7 +15,15 @@ import {
   resolveEnv,
   saveProviderTarget,
 } from "./config"
-import { loadModelCache, rememberModels, saveModelCache } from "./cache"
+import {
+  capabilityMemoryCache,
+  capabilityMemoryKey,
+  loadModelCache,
+  pruneCapabilityMemory,
+  rememberModels,
+  saveModelCache,
+  type ModelCache,
+} from "./cache"
 import { buildConfig } from "./models"
 import { supportedProviderKinds } from "./providers"
 import { probe } from "./probe"
@@ -31,24 +39,53 @@ function errorMessage(e: unknown) {
 }
 
 async function probeModels(
-  provider?: Pick<Provider, "options" | "models">,
+  provider: Pick<Provider, "options" | "models"> | undefined,
+  capabilityMemory: Map<string, ModelCache>,
   onError?: (target: string, e: unknown) => Promise<void>,
 ) {
   const list = getProviderTargets(provider)
-  if (!Object.keys(list).length) return {}
+  const configured = getConfiguredTargets(provider)
   const sharedKey = getProviderApiKey(provider)
+  // Prune before probing so removing the last target also clears instance
+  // memory, even when there is nothing left to probe.
+  const active = new Set(
+    Object.entries(list).map(([id, item]) =>
+      capabilityMemoryKey(id, item.url, item.apiKey || (configured[id] ? sharedKey : "")),
+    ),
+  )
+  pruneCapabilityMemory(capabilityMemory, active)
+  if (!Object.keys(list).length) return {}
+
   const cache = await loadModelCache()
   let cacheChanged = false
 
   const all = await Promise.all(
     Object.entries(list).map(async ([id, item]) => {
       try {
-        const found = await probe(item.url, item.kind, { ...item, apiKey: item.apiKey || sharedKey })
-        const remembered = rememberModels(cache, item.url, found.models)
-        cacheChanged ||= remembered.changed
+        const apiKey = item.apiKey || (configured[id] ? sharedKey : "")
+        const found = await probe(
+          item.url,
+          item.kind,
+          { ...item, apiKey },
+          { auto: !configured[id] },
+        )
+        let models = found.models
+        // Capability memory exists only for llama-swap. Anonymous targets use
+        // the legacy file cache; authenticated ones stay in this instance so
+        // another target with the same URL cannot inherit them.
+        if (found.kind === "llamaswap") {
+          if (apiKey) {
+            const memoryKey = capabilityMemoryKey(id, item.url, apiKey)
+            models = rememberModels(capabilityMemoryCache(capabilityMemory, memoryKey), item.url, found.models).models
+          } else {
+            const remembered = rememberModels(cache, item.url, found.models)
+            cacheChanged ||= remembered.changed
+            models = remembered.models
+          }
+        }
         // OpenAI-compatible SDKs already send the provider-wide key, so only a
         // target's own key needs to be added to its models.
-        return buildConfig(id, item.url, remembered.models, (provider?.models ?? {}) as Record<string, never>, item.apiKey)
+        return buildConfig(id, item.url, models, (provider?.models ?? {}) as Record<string, never>, item.apiKey)
       } catch (e) {
         await onError?.(id, e)
         return {}
@@ -70,6 +107,9 @@ export const LocalProviderPlugin: Plugin = async (ctx) => {
       },
     })
 
+  // In-memory only: authenticated llama-swap capability observations.
+  const capabilityMemory = new Map<string, ModelCache>()
+
   await log("info", `Local Provider plugin loaded v${pkg.version}. Supported backends: ${supportedProviderKinds.join(", ")}`)
 
   return {
@@ -82,6 +122,12 @@ export const LocalProviderPlugin: Plugin = async (ctx) => {
         targets: list,
       }
       delete options.baseURL
+      if (typeof options.apiKey === "string" && options.apiKey && options.includeDefaults !== false) {
+        await log(
+          "warn",
+          "A provider-wide apiKey is configured, so built-in default targets are skipped; add any default endpoint you use as an explicit target to include it.",
+        )
+      }
       // OpenCode can share nested config objects with its cached global
       // config, so replace `provider` rather than writing into it. Otherwise
       // the next instance would read these generated models back as the
@@ -97,6 +143,7 @@ export const LocalProviderPlugin: Plugin = async (ctx) => {
             options,
             models: (provider as Provider).models,
           },
+          capabilityMemory,
           async (target, e) => {
             // Built-in default targets are expected to be offline most of the time.
             if (!list[target]) return
@@ -148,7 +195,7 @@ export const LocalProviderPlugin: Plugin = async (ctx) => {
               message: "Which models should be listed?",
               options: [
                 { label: "Loaded models only", value: "loaded" },
-                { label: "All models the server offers", value: "all", hint: "llama-swap loads them on demand" },
+                { label: "All models the server offers", value: "all", hint: "llama-swap, LM Studio, Ollama or oMLX; nothing is loaded" },
               ],
             },
           ],
